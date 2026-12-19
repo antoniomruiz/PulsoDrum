@@ -1,4 +1,9 @@
 #include "DrumEngine.h"
+#include "PulsoBank.h"
+#include "AudioCapture.h"
+#include <sstream>
+#include <fstream>
+#include <iterator>
 #include <atomic>
 #include <cstdlib>
 #include <iostream>
@@ -27,7 +32,7 @@ int runHits(double sr, const Settings& settings, const std::vector<double>& time
     return hits;
 }
 
-int main() {
+int main(int argc, char** argv) {
     Settings s; s.thresholdDb = -28; s.retriggerMs = 20;
     for (const double sr : { 44100.0, 48000.0, 96000.0 }) {
         check(runHits(sr, s, {0.1, 0.2, 0.3, 0.6}) == 4, "Detects isolated impulses at host sample rates");
@@ -108,6 +113,167 @@ int main() {
         }
         check(hitTotal == 4, "Four synthetic drum hits detected without tail retriggers");
     }
+    // Portable .pulso container: exact PCM, order, mode and empty slots.
+    using namespace pulso::bankfile;
+    Contents pack;
+    auto named = std::make_shared<Sample>();
+    named->name = "Caja suave – café";
+    named->rate = 44100;
+    named->left = {-0.25f, 0.125f, 0, 0.24f};
+    named->right = {0.5f, -0.5f, 0.1f, 0.2f};
+    pack.bank[3] = named;
+    pack.bank[7] = makeDemo(Demo::tom);
+    pack.mode = Mode::velocity;
+    const auto encoded = encode(pack);
+    check(crc32(reinterpret_cast<const std::uint8_t*>("123456789"), 9) == 0xcbf43926u, "CRC32 matches IEEE known vector");
+    Contents reopened; std::string err;
+    check(decode(encoded.data(), encoded.size(), reopened, err), "Reads a valid saved .pulso bank");
+    check(reopened.mode == Mode::velocity && reopened.bank[0] == nullptr && reopened.bank[7] != nullptr,
+          "Preserves mode, order and empty slots");
+    check(reopened.bank[3]->name == named->name && reopened.bank[3]->rate == 44100 &&
+          reopened.bank[3]->left == named->left && reopened.bank[3]->right == named->right,
+          "Preserves UTF-8 name, sample rate and stereo PCM exactly");
+    check(reopened.bank[7]->left == pack.bank[7]->left && reopened.bank[7]->right.empty(),
+          "Preserves mono sample audio");
+    check(encode(reopened) == encoded, "Re-encoding makes byte-identical .pulso");
+    const auto emptyFile = encode(Contents{});
+    Contents emptyRestored;
+    check(decode(emptyFile.data(), emptyFile.size(), emptyRestored, err) &&
+          std::all_of(emptyRestored.bank.begin(), emptyRestored.bank.end(), [](const auto& ptr){return !ptr;}),
+          "Empty bank round trips");
+    auto corrupted = encoded; corrupted[20] ^= 0x20;
+    check(!decode(corrupted.data(), corrupted.size(), reopened, err) && reopened.bank[3]->name == named->name,
+          "Checksum rejects corrupted data without replacing previous bank");
+    check(!decode(encoded.data(), encoded.size()-3, reopened, err), "Rejects truncated bank");
+    auto invalidVersion = encoded; invalidVersion[7] = '2';
+    check(!decode(invalidVersion.data(), invalidVersion.size(), reopened, err), "Rejects unknown version");
+    auto invalidMode = encoded; invalidMode[8] = 9;
+    invalidMode.resize(invalidMode.size()-4); put32(invalidMode, crc32(invalidMode.data(), invalidMode.size()));
+    check(!decode(invalidMode.data(), invalidMode.size(), reopened, err), "Rejects invalid mode even with a valid checksum");
+    auto invalidFrames = encoded; invalidFrames[28] = 0xff; invalidFrames[29] = 0xff;
+    invalidFrames[30] = 0xff; invalidFrames[31] = 0x7f;
+    invalidFrames.resize(invalidFrames.size()-4); put32(invalidFrames, crc32(invalidFrames.data(), invalidFrames.size()));
+    check(!decode(invalidFrames.data(), invalidFrames.size(), reopened, err), "Rejects oversize frame count before allocation");
+    auto extra = encoded; extra.resize(extra.size()-4); extra.push_back(1); put32(extra, crc32(extra.data(), extra.size()));
+    check(!decode(extra.data(), extra.size(), reopened, err), "Rejects trailing data");
+    check(!validName(std::string("Bad\0Name",8)) && !validName(std::string(161,'A')), "Rejects invalid names");
+    bool threw = false;
+    auto bad = std::make_shared<Sample>(*named); bad->left[0] = std::numeric_limits<float>::quiet_NaN();
+    pack.bank[3] = bad;
+    try { (void) encode(pack); } catch (const std::exception&) { threw = true; }
+    check(threw, "Writer rejects non-finite PCM");
+    if (argc == 2) {
+        std::ifstream input(argv[1], std::ios::binary);
+        Bytes external((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
+        Contents thirdParty;
+        check(decode(external.data(), external.size(), thirdParty, err), "Reads the bank produced by external Python converter");
+        check(encode(thirdParty) == external, "External bank survives a byte-exact C++ round trip");
+    }
+
+    // Export capture and track handoff: portable tests independent of AU/JUCE.
+    capture::Recorder rec;
+    std::string captureError;
+    check(rec.start(48000, 1, capture::Source::wet, captureError, 0.01), "Arm a mono wet-only capture");
+    {
+        capture::Recorder::Block block(rec, {true,false,1000}, 4);
+        block.push(1,1,1,1);
+    }
+    check(rec.poll().armed && rec.poll().frames == 0, "Armed capture skips idle transport audio");
+    rec.transportReset();
+    check(rec.poll().armed, "Host reset before playback does not cancel armed capture");
+    {
+        capture::Recorder::Block block(rec, {true,true,12345}, 3);
+        block.push(0.7f,0.1f,0.9f,0.9f);
+        block.push(-0.2f,-0.6f,0.8f,0.8f);
+        block.push(0,0,0.8f,0.8f);
+    }
+    check(rec.poll().recording && rec.poll().frames == 3 && rec.poll().startSample == 12345,
+          "Capture starts at playing transport and keeps silent frames");
+    {
+        capture::Recorder::Block block(rec, {true,false,12348}, 4);
+        block.push(1,1,1,1);
+    }
+    auto takeInfo = rec.poll();
+    const auto* take = rec.completedTake();
+    check(takeInfo.ready && takeInfo.end == capture::End::transportStopped && takeInfo.frames == 3 && take,
+          "Transport stop completes capture without trailing idle blocks");
+    check(close(take->pcm[0],0.4f) && close(take->pcm[1],-0.4f) && close(take->pcm[2],0),
+          "Wet mono export averages stereo samples and excludes dry/wet mix");
+    std::ostringstream waveBytes(std::ios::out | std::ios::binary);
+    check(capture::writeWave(waveBytes,*take,captureError), "Exports capture to WAV");
+    auto bytes = waveBytes.str();
+    auto le = [](const std::string& data, std::size_t offset, std::size_t n) {
+        std::uint32_t v = 0;
+        for (std::size_t j=0;j<n;++j) v |= static_cast<std::uint32_t>(static_cast<unsigned char>(data[offset+j])) << (8*j);
+        return v;
+    };
+    check(bytes.size()==70 && bytes.substr(0,4)=="RIFF" && le(bytes,4,4)==62 &&
+          bytes.substr(8,4)=="WAVE" && bytes.substr(12,4)=="fmt " && le(bytes,20,2)==3 &&
+          le(bytes,22,2)==1 && le(bytes,24,4)==48000 && le(bytes,34,2)==32 &&
+          bytes.substr(38,4)=="fact" && le(bytes,46,4)==3 && bytes.substr(50,4)=="data" &&
+          le(bytes,54,4)==12, "Valid IEEE float WAV mono header and RIFF/fact/data lengths");
+    std::uint32_t bits = le(bytes,58,4); float monoValue; std::memcpy(&monoValue,&bits,4);
+    check(close(monoValue,0.4f), "WAV contains the captured mono sample");
+    check(!rec.start(48000,2,capture::Source::mix,captureError,0.01), "Unsaved take cannot be silently replaced");
+    check(rec.discard(), "Discard completed take");
+    check(rec.start(96000,2,capture::Source::mix,captureError,0.01), "Arm a stereo output mix take");
+    {
+        capture::Recorder::Block block(rec, {false,true,std::nullopt}, 2);
+        block.push(0.1f,0.2f,1.25f,-1.25f);
+        block.push(0.3f,0.4f,0.6f,-0.7f);
+        rec.stop();
+        check(!rec.poll().ready, "Stopping cannot read or free a block still in flight");
+    }
+    take=rec.completedTake();
+    check(take && take->info().frames==2 && close(take->pcm[0],1.25f) && close(take->pcm[1],-1.25f) &&
+          close(take->pcm[2],0.6f) && close(take->pcm[3],-0.7f), "Stereo mix preserves both channels and float peaks");
+    std::ostringstream stereoWav(std::ios::out | std::ios::binary);
+    check(capture::writeWave(stereoWav,*take,captureError) && le(stereoWav.str(),22,2)==2 &&
+          le(stereoWav.str(),24,4)==96000 && le(stereoWav.str(),54,4)==16,
+          "Stereo WAV has correct sample rate, channels and byte count");
+    check(rec.discard() && rec.start(48000,2,capture::Source::wet,captureError,0.00005),
+          "Arm a deliberately capacity-limited test take");
+    {
+        capture::Recorder::Block block(rec, {false,true,std::nullopt}, 4);
+        for (int j=0;j<4;++j) block.push(0.1f,0.2f,0,0);
+    }
+    takeInfo=rec.poll();
+    check(takeInfo.ready && takeInfo.end==capture::End::limit && takeInfo.frames==2,
+          "Capacity limit stops exactly without buffer overflow");
+    check(rec.discard() && rec.start(48000,1,capture::Source::wet,captureError,0.01),
+          "Arm test take after capacity stop");
+    {
+        capture::Recorder::Block block(rec, {true,true,500}, 2);
+        block.push(0.4f,0.4f,0,0); block.push(0.3f,0.3f,0,0);
+    }
+    {
+        capture::Recorder::Block block(rec, {true,true,1000}, 2);
+        block.push(1,1,0,0);
+    }
+    takeInfo=rec.poll();
+    check(takeInfo.ready && takeInfo.end==capture::End::discontinuity && takeInfo.frames==2,
+          "Transport jump terminates capture instead of splicing different time positions");
+    check(rec.discard() && rec.start(48000,1,capture::Source::wet,captureError,0.01),
+          "Start after transport jump");
+    rec.stop(); take = rec.completedTake();
+    std::ostringstream emptyWav;
+    check(take && !capture::writeWave(emptyWav,*take,captureError) && emptyWav.str().empty(),
+          "Empty take cannot export a fake recording");
+    check(rec.discard(), "Empty stopped take can be discarded");
+    check(rec.start(48000,1,capture::Source::wet,captureError,0.01), "Arm for sample-rate mismatch test");
+    {
+        capture::Recorder::Block block(rec, {true,true,0}, 2, 96000);
+        block.push(0.7f,0.7f,0,0);
+    }
+    check(rec.poll().end==capture::End::interrupted && rec.poll().frames == 0 && rec.discard(),
+          "Sample-rate changes cannot create a WAV tagged with the wrong rate");
+    // Verify that the independent wet tap retains a stereo sample even when the audio bus is mono.
+    Engine wetTap; wetTap.prepare(48000); Bank wetBank; wetBank[0] = sample({0.4f},48000,{0.8f});
+    wetTap.setBank(&wetBank); Settings wetSettings; wetSettings.thresholdDb=0; wetSettings.mix=0; wetSettings.invert=true; wetSettings.dynamics=0;
+    wetTap.setSettings(wetSettings); wetTap.reset(); wetTap.audition(0);
+    auto tapped = wetTap.process(0.2f,0.2f,true);
+    check(close(tapped.left,0.2f) && close(tapped.wetLeft,-0.4f) && close(tapped.wetRight,-0.8f),
+          "Wet tap remains stereo, respects polarity, ignores mix and does not change host dry output");
     // Publisher + simulated audio thread: no allocation/destruction in acquire.
     BankExchange mailbox; Bank source; source[0] = sample({0.25f}); mailbox.publish(source);
     std::atomic<bool> done {false}, valid {true};

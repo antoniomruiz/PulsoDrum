@@ -2,6 +2,8 @@
 #include <juce_audio_processors/juce_audio_processors.h>
 #include <juce_audio_formats/juce_audio_formats.h>
 #include "DrumEngine.h"
+#include "PulsoBank.h"
+#include "AudioCapture.h"
 #include <mutex>
 
 namespace pulso {
@@ -26,8 +28,8 @@ public:
 
     const juce::String getName() const override { return "Pulso Drum"; }
     void prepareToPlay(double sampleRate, int maxBlockSize) override;
-    void releaseResources() override { engine.reset(); }
-    void reset() override { engine.reset(); }
+    void releaseResources() override { recorder.transportReset(); engine.reset(); }
+    void reset() override { recorder.transportReset(); engine.reset(); }
     void processBlock(juce::AudioBuffer<float>&, juce::MidiBuffer&) override;
     bool isBusesLayoutSupported(const BusesLayout&) const override;
     bool acceptsMidi() const override { return false; }
@@ -47,7 +49,16 @@ public:
     juce::AudioProcessorValueTreeState parameters;
     static juce::AudioProcessorValueTreeState::ParameterLayout makeLayout();
 
-    bool loadWav(int slot, const juce::File& file, juce::String& error);
+    bool loadAudio(int slot, const juce::File& file, juce::String& error);
+    bool importAudioBank(const juce::Array<juce::File>& files, juce::String& error);
+    bool openPulso(const juce::File& file, juce::String& error);
+    bool savePulso(const juce::File& file, juce::String& error) const;
+    bool startCapture(int channels, capture::Source source, juce::String& error);
+    void stopCapture() noexcept { recorder.stop(); }
+    capture::Info captureInfo() noexcept { return recorder.poll(); }
+    bool discardCapture() noexcept { return recorder.discard(); }
+    bool exportCapture(const juce::File& file, juce::String& error);
+    juce::File lastCaptureFile() const { return lastExport; } // UI thread only
     void loadDemo(int slot, Demo type);
     void clearSlot(int slot);
     Bank getBank() const;
@@ -67,6 +78,8 @@ private:
         std::atomic<bool> hit { false };
     };
     void replaceSlot(int slot, SamplePtr);
+    void replaceBank(Bank);
+    static SamplePtr readAudio(const juce::File&, juce::String&);
     Settings readSettings() const noexcept;
     void writeHistory(float input, float detection, bool fired) noexcept;
 
@@ -75,6 +88,9 @@ private:
     Bank masterBank;
     BankExchange exchange;
     Engine engine;
+    capture::Recorder recorder;
+    std::atomic<double> captureRate {0};
+    juce::File lastExport; // message thread only
     std::array<HistoryCell, historySize> history {};
     std::atomic<std::uint64_t> historyEnd { 0 }, hitCount { 0 };
     std::atomic<int> auditionSlot { -1 };

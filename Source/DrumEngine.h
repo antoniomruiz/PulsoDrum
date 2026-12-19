@@ -212,7 +212,7 @@ private:
     std::uint64_t stamp = 0;
 };
 
-struct Frame { float left = 0, right = 0, detector = 0; bool hit = false; };
+struct Frame { float left = 0, right = 0, detector = 0; bool hit = false; float wetLeft = 0, wetRight = 0; };
 class Engine {
 public:
     void prepare(double rate) noexcept {
@@ -241,7 +241,7 @@ public:
         const float wetL = mono ? 0.5f * (wet[0] + wet[1]) : wet[0];
         return { finite((left * (1 - m) + wetL * m * sign) * smoothGain),
                  finite((right * (1 - m) + wet[1] * m * sign) * smoothGain),
-                 hit.level, hit.fired };
+                 hit.level, hit.fired, finite(wet[0] * sign * smoothGain), finite(wet[1] * sign * smoothGain) };
     }
 private:
     Settings params;

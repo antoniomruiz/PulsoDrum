@@ -152,8 +152,8 @@ PulsoEditor::PulsoEditor(PulsoProcessor& p) : AudioProcessorEditor(&p), processo
     for (int i = 0; i < static_cast<int>(slotCount); ++i) {
         auto& row = rows[static_cast<std::size_t>(i)];
         row.select.setTooltip("Select this slot for loading a factory demo.");
-        row.load.setButtonText("WAV");
-        row.load.setTooltip("Load a WAV file into slot " + juce::String(i + 1));
+        row.load.setButtonText("FILE");
+        row.load.setTooltip("Load a WAV, AIFF or FLAC file into slot " + juce::String(i + 1));
         row.play.setButtonText("▶");
         row.play.setTooltip("Audition sample through the wet output. Logic must be processing audio.");
         row.clear.setButtonText("×");
@@ -171,10 +171,53 @@ PulsoEditor::PulsoEditor(PulsoProcessor& p) : AudioProcessorEditor(&p), processo
     statusLabel.setJustificationType(juce::Justification::centredLeft);
     statusLabel.setMinimumHorizontalScale(0.85f);
     addAndMakeVisible(statusLabel);
-    status("Load a WAV or choose an original demo.");
+    for (auto* button : { &importBank, &openBank, &saveBank }) {
+        button->setColour(juce::TextButton::buttonColourId, juce::Colour(0xff243939));
+        addAndMakeVisible(*button);
+    }
+    importBank.setTooltip("Select 1–8 WAV/AIFF/FLAC files. Replaces all slots. Files are sorted by name.");
+    openBank.setTooltip("Open a .pulso bank. Replaces all slots and restores playback mode.");
+    saveBank.setTooltip("Export the eight slots and playback mode as one portable .pulso file.");
+    importBank.onClick = [this] { chooseBank(BankAction::importAudio); };
+    openBank.onClick = [this] { chooseBank(BankAction::openPulso); };
+    saveBank.onClick = [this] { chooseBank(BankAction::savePulso); };
+    captureChannels.addItem("Mono", 1); captureChannels.addItem("Stereo", 2);
+    captureChannels.setSelectedId(2, juce::dontSendNotification);
+    captureChannels.setTooltip("Capture in one channel or two channels. Mono sums left and right at equal gain.");
+    captureSource.addItem("Samples only", 1); captureSource.addItem("Output mix", 2);
+    captureSource.setSelectedId(1, juce::dontSendNotification);
+    captureSource.setTooltip("Samples only ignores the dry/wet blend. Output mix records the actual plugin output.");
+    for (auto* c : { &captureChannels, &captureSource }) addAndMakeVisible(*c);
+    for (auto* b : { &captureToggle, &exportWav, &revealWav, &discardTake }) addAndMakeVisible(*b);
+    addAndMakeVisible(dragWav);
+    captureToggle.setTooltip("Arm while stopped, then press Play in Logic. Stop to finish the take.");
+    exportWav.setTooltip("Export the finished take as a 32-bit float WAV.");
+    dragWav.setTooltip("Click and drag the exported file below existing Logic tracks to create an audio track.");
+    revealWav.setTooltip("Reveal the exported WAV in Finder.");
+    discardTake.setTooltip("Discard the in-memory take. Does not delete exported files.");
+    captureToggle.onClick = [this] { captureAction(); };
+    exportWav.onClick = [this] { chooseCaptureFile(); };
+    discardTake.onClick = [this] {
+        if (processor.discardCapture()) status("Take discarded. Any exported WAV remains on disk.");
+        else status("Stop and wait for the capture to finish.", true);
+        refreshCapture();
+    };
+    revealWav.onClick = [this] {
+        const auto file = processor.lastCaptureFile();
+        if (file.existsAsFile()) file.revealToUser();
+        else status("Export a WAV first.", true);
+    };
+    // A click is a Finder fallback; dragging invokes the native file-drop operation.
+    dragWav.onClick = revealWav.onClick;
+    captureStatus.setFont(font(11.5f, juce::Font::bold));
+    captureStatus.setColour(juce::Label::textColourId, muted);
+    captureStatus.setJustificationType(juce::Justification::centredRight);
+    addAndMakeVisible(captureStatus);
+    refreshCapture();
+    status("Open a .pulso, import audio or choose an original demo.");
     refreshBank();
     setSelected(0);
-    setSize(1080, 660);
+    setSize(1080, 751);
     setResizable(false, false);
     startTimerHz(30);
 }
@@ -212,8 +255,8 @@ void PulsoEditor::loadDemo(Demo type) {
 void PulsoEditor::chooseFile(int slot) {
     if (chooser) return;
     setSelected(slot);
-    chooser = std::make_unique<juce::FileChooser>("Choose a drum sample (WAV)",
-                  juce::File::getSpecialLocation(juce::File::userMusicDirectory), "*.wav;*.wave");
+    chooser = std::make_unique<juce::FileChooser>("Choose a drum sample (WAV, AIFF, FLAC)",
+                  juce::File::getSpecialLocation(juce::File::userMusicDirectory), "*.wav;*.wave;*.aif;*.aiff;*.flac");
     juce::Component::SafePointer<PulsoEditor> safe(this);
     chooser->launchAsync(juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles,
         [safe, slot](const juce::FileChooser& result) {
@@ -221,7 +264,7 @@ void PulsoEditor::chooseFile(int slot) {
             const auto file = result.getResult();
             if (file != juce::File()) {
                 juce::String error;
-                if (safe->processor.loadWav(slot, file, error)) {
+                if (safe->processor.loadAudio(slot, file, error)) {
                     safe->refreshBank(); safe->status("Loaded " + file.getFileName());
                 } else safe->status(error, true);
             }
@@ -229,8 +272,129 @@ void PulsoEditor::chooseFile(int slot) {
             juce::MessageManager::callAsync([safe] { if (safe != nullptr) safe->chooser.reset(); });
         });
 }
+void PulsoEditor::chooseBank(BankAction action) {
+    if (chooser) return;
+    const bool saving = action == BankAction::savePulso;
+    const bool importing = action == BankAction::importAudio;
+    auto folder = juce::File::getSpecialLocation(juce::File::userMusicDirectory);
+    if (saving) folder = folder.getChildFile("Pulso Bank.pulso");
+    chooser = std::make_unique<juce::FileChooser>(
+        saving ? "Save samples as a .pulso bank" :
+            importing ? "Import 1–8 audio files (replace all slots)" : "Open .pulso (replace all slots)",
+        folder, importing ? "*.wav;*.wave;*.aif;*.aiff;*.flac" : "*.pulso");
+    juce::Component::SafePointer<PulsoEditor> safe(this);
+    int flags = juce::FileBrowserComponent::canSelectFiles;
+    flags |= saving ? (juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::warnAboutOverwriting)
+                    : juce::FileBrowserComponent::openMode;
+    if (importing) flags |= juce::FileBrowserComponent::canSelectMultipleItems;
+    chooser->launchAsync(flags, [safe, saving, importing](const juce::FileChooser& result) {
+        if (safe == nullptr) return;
+        juce::String error;
+        if (importing) {
+            const auto files = result.getResults();
+            if (!files.isEmpty()) {
+                if (safe->processor.importAudioBank(files, error)) {
+                    safe->refreshBank(); safe->setSelected(0);
+                    safe->status("Imported " + juce::String(files.size()) + " sample(s). SAVE .PULSO to export.");
+                } else safe->status(error, true);
+            }
+        } else {
+            const auto file = result.getResult();
+            if (file != juce::File()) {
+                if (saving) {
+                    if (safe->processor.savePulso(file, error))
+                        safe->status("Saved " + file.getFileName());
+                    else safe->status(error, true);
+                } else {
+                    if (safe->processor.openPulso(file, error)) {
+                        safe->refreshBank(); safe->setSelected(0); safe->status("Opened " + file.getFileName());
+                    } else safe->status(error, true);
+                }
+            }
+        }
+        juce::MessageManager::callAsync([safe] { if (safe != nullptr) safe->chooser.reset(); });
+    });
+}
+
+juce::String PulsoEditor::captureTime(std::size_t frames, double rate) {
+    if (rate <= 0) return "00:00";
+    const auto seconds = static_cast<int>(static_cast<double>(frames) / rate);
+    return juce::String(seconds / 60).paddedLeft('0', 2) + ":" + juce::String(seconds % 60).paddedLeft('0', 2);
+}
+
+void PulsoEditor::captureAction() {
+    const auto info = processor.captureInfo();
+    if (info.armed || info.recording) {
+        processor.stopCapture();
+        status("Capture stopped. Export the take when ready.");
+    } else if (!info.exists) {
+        juce::String error;
+        if (processor.startCapture(captureChannels.getSelectedId() == 1 ? 1 : 2,
+                captureSource.getSelectedId() == 1 ? capture::Source::wet : capture::Source::mix, error))
+            status("Capture armed. Play Logic from the desired start; stop after the final tail.");
+        else status(error, true);
+    } else {
+        status("Export or discard the previous take first.", true);
+    }
+    refreshCapture();
+}
+
+void PulsoEditor::chooseCaptureFile() {
+    if (chooser) return;
+    const auto info = processor.captureInfo();
+    if (!info.ready || !info.frames) { status("No completed capture to export.", true); return; }
+    auto file = juce::File::getSpecialLocation(juce::File::userMusicDirectory)
+                    .getChildFile(info.channels == 1 ? "Pulso Mono.wav" : "Pulso Stereo.wav");
+    chooser = std::make_unique<juce::FileChooser>("Export WAV capture", file, "*.wav");
+    juce::Component::SafePointer<PulsoEditor> safe(this);
+    chooser->launchAsync(juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::canSelectFiles |
+                        juce::FileBrowserComponent::warnAboutOverwriting,
+        [safe](const juce::FileChooser& result) {
+            if (safe == nullptr) return;
+            const auto target = result.getResult();
+            if (target != juce::File()) {
+                juce::String error;
+                if (safe->processor.exportCapture(target, error)) {
+                    // Release memory only after a successful export; lastExport retains the actual path.
+                    safe->processor.discardCapture();
+                    safe->status("WAV exported. Drag to empty Tracks area at the original start position.");
+                } else safe->status(error, true);
+                safe->refreshCapture();
+            }
+            juce::MessageManager::callAsync([safe] { if (safe != nullptr) safe->chooser.reset(); });
+        });
+}
+
+void PulsoEditor::refreshCapture() {
+    const auto info = processor.captureInfo();
+    const auto file = processor.lastCaptureFile();
+    captureToggle.setEnabled(!info.exists || info.armed || info.recording);
+    captureToggle.setButtonText(info.armed || info.recording ? "STOP" : "ARM CAPTURE");
+    captureChannels.setEnabled(!info.exists); captureSource.setEnabled(!info.exists);
+    exportWav.setEnabled(info.ready && info.frames > 0);
+    discardTake.setEnabled(info.ready);
+    const bool exported = file.existsAsFile();
+    dragWav.setVisible(exported); revealWav.setVisible(exported);
+    if (exported) dragWav.setFile(file);
+    juce::String state;
+    if (info.armed) state = "ARMED · " + captureTime(info.capacity, info.rate) + " MAX";
+    else if (info.recording) state = "REC " + captureTime(info.frames, info.rate) + " / " + captureTime(info.capacity, info.rate);
+    else if (info.exists && !info.ready) state = "FINISHING…";
+    else if (info.end == capture::End::limit) state = "LIMIT · " + captureTime(info.frames, info.rate);
+    else if (info.end == capture::End::discontinuity) state = "JUMP · " + captureTime(info.frames, info.rate);
+    else if (info.end == capture::End::interrupted) state = "STOPPED · " + captureTime(info.frames, info.rate);
+    else if (info.ready) state = "TAKE · " + captureTime(info.frames, info.rate);
+    else state = exported ? "WAV READY" : "READY";
+    captureStatus.setText(state, juce::dontSendNotification);
+    captureStatus.setColour(juce::Label::textColourId, info.recording ? red : info.armed ? amber : muted);
+    if (info.exists && info.startSample != capture::unknownPosition)
+        captureStatus.setTooltip("Start position in host samples: " + juce::String(static_cast<juce::int64>(info.startSample)));
+    else captureStatus.setTooltip("Exported audio starts at capture start. Align manually at the same timeline position.");
+}
+
 void PulsoEditor::timerCallback() {
     processor.reclaimBanks();
+    refreshCapture();
     if (processor.getBank() != lastBank) refreshBank();
     const auto count = processor.getHitCount();
     if (count != lastHit) { flash = 1.0f; lastHit = count; }
@@ -258,7 +422,18 @@ void PulsoEditor::resized() {
         r.clear.setBounds(1003, y, 33, 34);
     }
     polarity.setBounds(706, 585, 143, 30);
-    statusLabel.setBounds(24, 629, 1032, 23);
+    importBank.setBounds(24, 635, 213, 30);
+    openBank.setBounds(245, 635, 190, 30);
+    saveBank.setBounds(443, 635, 190, 30);
+    captureChannels.setBounds(24, 678, 98, 30);
+    captureSource.setBounds(130, 678, 146, 30);
+    captureToggle.setBounds(284, 678, 132, 30);
+    exportWav.setBounds(424, 678, 120, 30);
+    dragWav.setBounds(552, 678, 145, 30);
+    revealWav.setBounds(705, 678, 78, 30);
+    discardTake.setBounds(791, 678, 86, 30);
+    captureStatus.setBounds(885, 678, 171, 30);
+    statusLabel.setBounds(24, 724, 1032, 22);
 }
 
 void PulsoEditor::paintMeter(juce::Graphics& g, juce::Rectangle<float> r, float value, const juce::String& title) {
@@ -319,7 +494,9 @@ void PulsoEditor::paint(juce::Graphics& g) {
     g.setColour(teal); g.fillRoundedRectangle(24, 18, 8, 41, 4);
     label(g, "PULSO", {44, 13, 135, 32}, 28, ink, true);
     label(g, "DRUM REPLACER", {45, 45, 220, 17}, 12, teal, true);
-    label(g, "v0.1.0", {186, 24, 80, 20}, 12, muted);
+    g.setColour(border); g.drawVerticalLine(176, 18, 59);
+    label(g, "AMR-Sound", {188, 16, 130, 25}, 18, ink, true);
+    label(g, "v0.3.1", {189, 43, 125, 17}, 11, muted);
     g.setColour(flash > 0.05f ? teal.withMultipliedAlpha(0.35f + flash * 0.65f) : border);
     g.fillEllipse(326, 26, 13, 13);
     label(g, "HITS  " + juce::String(static_cast<juce::int64>(processor.getHitCount())), {347, 20, 120, 25}, 13, ink, true);
@@ -357,5 +534,7 @@ void PulsoEditor::paint(juce::Graphics& g) {
     label(g, "PLAY", {964, 232, 33, 20}, 10, muted, true, juce::Justification::centred);
     label(g, "DEL", {1003, 232, 33, 20}, 10, muted, true, juce::Justification::centred);
     label(g, "Wet only", {857, 586, 177, 24}, 11, muted);
+    label(g, "Import / Open replaces the bank. Save first.", {648, 635, 408, 30}, 12, muted);
+    g.setColour(border); g.drawHorizontalLine(671, 24, 1056);
 }
 }

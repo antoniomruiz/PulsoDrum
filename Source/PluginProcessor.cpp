@@ -1,5 +1,7 @@
 #include "PluginProcessor.h"
 #include "PluginEditor.h"
+#include <filesystem>
+#include <fstream>
 
 namespace pulso {
 using APVTS = juce::AudioProcessorValueTreeState;
@@ -63,6 +65,9 @@ Settings PulsoProcessor::readSettings() const noexcept {
 }
 
 void PulsoProcessor::prepareToPlay(double sr, int) {
+    const auto previousRate = captureRate.exchange(sr);
+    if (previousRate > 0 && previousRate != sr) recorder.interrupt();
+    else recorder.transportReset();
     engine.prepare(sr);
     bool changed = false;
     engine.setBank(exchange.acquire(changed));
@@ -98,12 +103,25 @@ void PulsoProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBu
     if (requested >= 0) engine.audition(requested);
     auto* l = buffer.getWritePointer(0);
     auto* r = channels > 1 ? buffer.getWritePointer(1) : nullptr;
+    std::optional<capture::Recorder::Block> captureBlock;
+    if (recorder.activeCapture() && !isNonRealtime()) {
+        capture::Transport t;
+        if (auto* playHead = getPlayHead()) {
+            if (const auto position = playHead->getPosition()) {
+                t.knownPlaying = true;
+                t.playing = position->getIsPlaying();
+                if (const auto time = position->getTimeInSamples()) t.position = static_cast<std::int64_t>(*time);
+            }
+        }
+        captureBlock.emplace(recorder, t, n, captureRate.load(std::memory_order_relaxed));
+    }
     std::uint64_t hits = 0;
     for (int i = 0; i < n; ++i) {
         const float left = l[i], right = r ? r[i] : left;
         const auto f = engine.process(left, right, r == nullptr);
         l[i] = f.left;
         if (r) r[i] = f.right;
+        if (captureBlock) captureBlock->push(f.wetLeft, f.wetRight, f.left, r ? f.right : f.left);
         const float input = std::max(std::abs(finite(left)), std::abs(finite(right)));
         const float output = r ? std::max(std::abs(f.left), std::abs(f.right)) : std::abs(f.left);
         meterInput = std::max(input, meterInput * meterDecay);
@@ -158,45 +176,150 @@ void PulsoProcessor::replaceSlot(int slot, SamplePtr sample) {
 void PulsoProcessor::loadDemo(int slot, Demo type) { replaceSlot(slot, makeDemo(type)); }
 void PulsoProcessor::clearSlot(int slot) { replaceSlot(slot, nullptr); }
 
-bool PulsoProcessor::loadWav(int slot, const juce::File& file, juce::String& error) {
-    if (slot < 0 || slot >= static_cast<int>(slotCount)) {
-        error = "Invalid slot"; return false;
+bool PulsoProcessor::startCapture(int channels, capture::Source source, juce::String& error) {
+    const auto rate = captureRate.load(std::memory_order_acquire);
+    if (rate < 8000 || rate > 192000 || !std::isfinite(rate)) {
+        error = "Play Logic once to initialise the audio engine."; return false;
     }
-    if (!file.existsAsFile() || !file.hasFileExtension("wav;wave")) {
-        error = "Choose a WAV file."; return false;
+    std::string reason;
+    if (!recorder.start(rate, channels, source, reason)) {
+        error = juce::String::fromUTF8(reason.c_str()); return false;
     }
-    auto stream = file.createInputStream();
-    if (!stream || !stream->openedOk()) { error = "Unable to open file."; return false; }
-    juce::WavAudioFormat format;
-    std::unique_ptr<juce::AudioFormatReader> reader(format.createReaderFor(stream.release(), true));
-    if (!reader) { error = "Unsupported or damaged WAV."; return false; }
+    error = juce::String(); return true;
+}
+
+bool PulsoProcessor::exportCapture(const juce::File& file, juce::String& error) {
+    if (!file.hasFileExtension("wav")) { error = "Choose a .wav filename."; return false; }
+    const auto* take = recorder.completedTake();
+    if (!take) { error = "Stop the capture and wait for it to finish first."; return false; }
+    // The complete take is immutable after the audio reader quiesces. All disk I/O runs on the UI thread.
+    try {
+        juce::TemporaryFile temp(file);
+        std::ofstream out(std::filesystem::u8path(temp.getFile().getFullPathName().toStdString()),
+                          std::ios::binary | std::ios::trunc);
+        if (!out) { error = "Unable to open temporary audio file."; return false; }
+        std::string reason;
+        if (!capture::writeWave(out, *take, reason)) {
+            error = juce::String::fromUTF8(reason.c_str()); return false;
+        }
+        out.flush();
+        out.close();
+        if (!out || !temp.overwriteTargetFileWithTemporary()) {
+            error = "Unable to save captured WAV."; return false;
+        }
+        lastExport = file;
+        error = juce::String(); return true;
+    } catch (const std::exception& e) {
+        error = juce::String::fromUTF8(e.what()); return false;
+    }
+}
+
+SamplePtr PulsoProcessor::readAudio(const juce::File& file, juce::String& error) {
+    if (!file.existsAsFile() || !file.hasFileExtension("wav;wave;aif;aiff;flac")) {
+        error = "Choose a standard WAV, AIFF or FLAC audio file."; return {};
+    }
+    juce::AudioFormatManager formats;
+    formats.registerBasicFormats();
+    std::unique_ptr<juce::AudioFormatReader> reader(formats.createReaderFor(file));
+    if (!reader) { error = "Unsupported or damaged audio file."; return {}; }
     const auto frames = reader->lengthInSamples;
     const auto sr = reader->sampleRate;
     if (reader->numChannels < 1 || reader->numChannels > 2 || !std::isfinite(sr) || sr < 8000 || sr > 192000 ||
         frames < 1 || frames > static_cast<juce::int64>(maxFrames) ||
         static_cast<double>(frames) / sr > maxSampleSeconds) {
-        error = "Use mono/stereo WAV, 8–192 kHz, <=10 s and <=480,000 frames.";
-        return false;
+        error = "Use mono/stereo, 8–192 kHz, <=10 s and <=480,000 frames.";
+        return {};
     }
     const int count = static_cast<int>(frames);
     juce::AudioBuffer<float> data(static_cast<int>(reader->numChannels), count);
     data.clear();
-    if (!reader->read(&data, 0, count, 0, true, true)) { error = "WAV decoding failed."; return false; }
+    if (!reader->read(&data, 0, count, 0, true, true)) { error = "Audio decoding failed."; return {}; }
     auto sample = std::make_shared<Sample>();
     sample->rate = sr;
     sample->name = file.getFileNameWithoutExtension().substring(0, 160).toStdString();
+    if (!bankfile::validName(sample->name)) sample->name = "Imported sample";
     const auto* l = data.getReadPointer(0);
     sample->left.assign(l, l + count);
     if (data.getNumChannels() == 2) {
         const auto* r = data.getReadPointer(1);
         sample->right.assign(r, r + count);
     }
-    for (auto& v : sample->left) v = finite(v);
-    for (auto& v : sample->right) v = finite(v);
-    if (!sample->valid()) { error = "Invalid sample."; return false; }
-    replaceSlot(slot, std::move(sample));
+    for (auto& v : sample->left) if (!std::isfinite(v)) { error = "Non-finite audio"; return {}; }
+    for (auto& v : sample->right) if (!std::isfinite(v)) { error = "Non-finite audio"; return {}; }
+    if (!sample->valid()) { error = "Invalid sample."; return {}; }
     error = juce::String();
+    return sample;
+}
+
+bool PulsoProcessor::loadAudio(int slot, const juce::File& file, juce::String& error) {
+    if (slot < 0 || slot >= static_cast<int>(slotCount)) { error = "Invalid slot"; return false; }
+    auto sample = readAudio(file, error);
+    if (!sample) return false;
+    replaceSlot(slot, std::move(sample));
     return true;
+}
+
+void PulsoProcessor::replaceBank(Bank next) {
+    std::lock_guard<std::mutex> lock(bankMutex);
+    masterBank = std::move(next);
+    exchange.publish(masterBank);
+}
+
+bool PulsoProcessor::importAudioBank(const juce::Array<juce::File>& files, juce::String& error) {
+    if (files.isEmpty() || files.size() > static_cast<int>(slotCount)) {
+        error = "Select 1–8 audio files."; return false;
+    }
+    std::vector<juce::File> ordered;
+    for (const auto& file : files) ordered.push_back(file);
+    std::sort(ordered.begin(), ordered.end(), [](const juce::File& a, const juce::File& b) {
+        const auto cmp = a.getFileName().compareIgnoreCase(b.getFileName());
+        return cmp == 0 ? a.getFullPathName().compare(b.getFullPathName()) < 0 : cmp < 0;
+    });
+    Bank next;
+    for (std::size_t i = 0; i < ordered.size(); ++i) {
+        next[i] = readAudio(ordered[i], error);
+        if (!next[i]) { error = ordered[i].getFileName() + ": " + error; return false; }
+    }
+    // A validated whole-bank replacement is published atomically; failed import leaves the existing bank intact.
+    replaceBank(std::move(next));
+    error = juce::String(); return true;
+}
+
+bool PulsoProcessor::openPulso(const juce::File& file, juce::String& error) {
+    if (!file.existsAsFile() || !file.hasFileExtension("pulso") || file.getSize() <= 0 ||
+        file.getSize() > static_cast<juce::int64>(bankfile::maxBytes)) {
+        error = "Choose a valid .pulso file (max 32 MiB)."; return false;
+    }
+    juce::MemoryBlock bytes;
+    if (!file.loadFileAsData(bytes)) { error = "Unable to read bank."; return false; }
+    bankfile::Contents next;
+    std::string reason;
+    if (!bankfile::decode(bytes.getData(), bytes.getSize(), next, reason)) {
+        error = juce::String::fromUTF8(reason.c_str()); return false;
+    }
+    replaceBank(std::move(next.bank));
+    if (auto* mode = parameters.getParameter(ids::mode)) {
+        mode->beginChangeGesture();
+        mode->setValueNotifyingHost(mode->convertTo0to1(static_cast<float>(next.mode)));
+        mode->endChangeGesture();
+    }
+    error = juce::String(); return true;
+}
+
+bool PulsoProcessor::savePulso(const juce::File& file, juce::String& error) const {
+    if (!file.hasFileExtension("pulso")) { error = "Use the .pulso extension."; return false; }
+    try {
+        bankfile::Contents pack { getBank(), readSettings().mode };
+        const auto bytes = bankfile::encode(pack);
+        juce::TemporaryFile temp(file);
+        if (!temp.getFile().replaceWithData(bytes.data(), bytes.size()) ||
+            !temp.overwriteTargetFileWithTemporary()) {
+            error = "Unable to save bank."; return false;
+        }
+        error = juce::String(); return true;
+    } catch (const std::exception& e) {
+        error = juce::String::fromUTF8(e.what()); return false;
+    }
 }
 
 // Embed sample PCM in the Logic project rather than depending on external paths.

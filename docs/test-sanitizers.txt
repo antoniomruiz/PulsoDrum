@@ -32,7 +32,49 @@ PASS: Original demo valid, finite and peak-normalised
 PASS: Four synthetic drum hits detected without tail retriggers
 PASS: Four synthetic drum hits detected without tail retriggers
 PASS: Four synthetic drum hits detected without tail retriggers
+PASS: CRC32 matches IEEE known vector
+PASS: Reads a valid saved .pulso bank
+PASS: Preserves mode, order and empty slots
+PASS: Preserves UTF-8 name, sample rate and stereo PCM exactly
+PASS: Preserves mono sample audio
+PASS: Re-encoding makes byte-identical .pulso
+PASS: Empty bank round trips
+PASS: Checksum rejects corrupted data without replacing previous bank
+PASS: Rejects truncated bank
+PASS: Rejects unknown version
+PASS: Rejects invalid mode even with a valid checksum
+PASS: Rejects oversize frame count before allocation
+PASS: Rejects trailing data
+PASS: Rejects invalid names
+PASS: Writer rejects non-finite PCM
+PASS: Reads the bank produced by external Python converter
+PASS: External bank survives a byte-exact C++ round trip
+PASS: Arm a mono wet-only capture
+PASS: Armed capture skips idle transport audio
+PASS: Host reset before playback does not cancel armed capture
+PASS: Capture starts at playing transport and keeps silent frames
+PASS: Transport stop completes capture without trailing idle blocks
+PASS: Wet mono export averages stereo samples and excludes dry/wet mix
+PASS: Exports capture to WAV
+PASS: Valid IEEE float WAV mono header and RIFF/fact/data lengths
+PASS: WAV contains the captured mono sample
+PASS: Unsaved take cannot be silently replaced
+PASS: Discard completed take
+PASS: Arm a stereo output mix take
+PASS: Stopping cannot read or free a block still in flight
+PASS: Stereo mix preserves both channels and float peaks
+PASS: Stereo WAV has correct sample rate, channels and byte count
+PASS: Arm a deliberately capacity-limited test take
+PASS: Capacity limit stops exactly without buffer overflow
+PASS: Arm test take after capacity stop
+PASS: Transport jump terminates capture instead of splicing different time positions
+PASS: Start after transport jump
+PASS: Empty take cannot export a fake recording
+PASS: Empty stopped take can be discarded
+PASS: Arm for sample-rate mismatch test
+PASS: Sample-rate changes cannot create a WAV tagged with the wrong rate
+PASS: Wet tap remains stereo, respects polarity, ignores mix and does not change host dry output
 PASS: Concurrent bank handoff survives 10,000 replacements
-35 checks passed.
+77 checks passed.
 
-ASan and UBSan run completed; leak detection disabled because LeakSanitizer cannot run under the environment debugger.
+ASan and UBSan run completed; LeakSanitizer disabled because it cannot run in this environment.

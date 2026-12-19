@@ -31,7 +31,30 @@ private:
     };
     void timerCallback() override;
     void chooseFile(int slot);
+    enum class BankAction { importAudio, openPulso, savePulso };
+    void chooseBank(BankAction);
     void refreshBank();
+    void captureAction();
+    void chooseCaptureFile();
+    void refreshCapture();
+    static juce::String captureTime(std::size_t frames, double rate);
+    class DragExportButton final : public juce::TextButton {
+    public:
+        DragExportButton() : juce::TextButton("DRAG TO LOGIC") {}
+        void setFile(juce::File path) { file = std::move(path); setEnabled(file.existsAsFile()); }
+        void mouseDown(const juce::MouseEvent& e) override { dragging = false; juce::TextButton::mouseDown(e); }
+        void mouseDrag(const juce::MouseEvent& e) override {
+            if (!dragging && e.getDistanceFromDragStart() > 5 && file.existsAsFile()) {
+                dragging = true;
+                juce::StringArray files; files.add(file.getFullPathName());
+                if (!juce::DragAndDropContainer::performExternalDragDropOfFiles(files, false, this))
+                    file.revealToUser();
+            } else if (!dragging) juce::TextButton::mouseDrag(e);
+        }
+    private:
+        juce::File file;
+        bool dragging = false;
+    };
     void setSelected(int slot);
     void loadDemo(Demo);
     void paintWave(juce::Graphics&, juce::Rectangle<float>);
@@ -46,6 +69,12 @@ private:
     juce::ComboBox mode;
     juce::TextButton polarity { "POLARITY Ø" };
     juce::TextButton kick { "Kick" }, snare { "Snare" }, tom { "Tom" };
+    juce::TextButton importBank { "IMPORT AUDIO BANK" }, openBank { "OPEN .PULSO" }, saveBank { "SAVE .PULSO" };
+    juce::ComboBox captureChannels, captureSource;
+    juce::TextButton captureToggle { "ARM CAPTURE" }, exportWav { "EXPORT WAV" },
+                     revealWav { "FINDER" }, discardTake { "DISCARD" };
+    DragExportButton dragWav;
+    juce::Label captureStatus;
     std::unique_ptr<ComboAttachment> modeAttachment;
     std::unique_ptr<ButtonAttachment> polarityAttachment;
     std::unique_ptr<juce::FileChooser> chooser;

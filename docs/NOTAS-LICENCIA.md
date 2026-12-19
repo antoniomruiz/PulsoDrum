@@ -11,4 +11,4 @@ Si distribuyes el binario bajo la vía AGPL, acompáñalo de su código fuente c
 
 Los tres sonidos de demostración se generan matemáticamente en Source/DrumEngine.h y no incluyen grabaciones ni librerías de terceros. Los WAV suministrados por los usuarios pertenecen a sus titulares; no los incluyas en una distribución sin permiso.
  
-"Pulso Drum" y "Pulso Audio" son nombres de trabajo, no marcas verificadas. Antes de publicar el producto, comprueba su disponibilidad y sustituye los identificadores de fabricante y producto por identificadores apropiados y estables. El ZIP de desarrollo no incluye binarios firmados o notarizados.
+"Pulso Drum" es el nombre del producto; "AMR-Sound" es el sello elegido por el creador. No se ha comprobado el registro o disponibilidad de esas marcas. Se conservan deliberadamente los identificadores del plugin de versiones anteriores para ayudar a preservar las sesiones; antes de una publicación comercial, comprueba nombre y códigos.  El ZIP de desarrollo no incluye binarios firmados o notarizados.

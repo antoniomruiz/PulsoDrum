@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(PulsoDrum VERSION 0.1.0 LANGUAGES C CXX)
+project(PulsoDrum VERSION 0.3.1 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -26,7 +26,8 @@ if(PULSO_BUILD_PLUGIN)
     endif()
 
     juce_add_plugin(PulsoDrum
-        COMPANY_NAME "Pulso Audio"
+        COMPANY_NAME "AMR-Sound"
+        # Preserve bundle ID and AU type/subtype/manufacturer IDs for existing sessions.
         BUNDLE_ID "audio.pulso.drum"
         PLUGIN_MANUFACTURER_CODE Plso
         PLUGIN_CODE Pldr
@@ -42,11 +43,11 @@ if(PULSO_BUILD_PLUGIN)
         COPY_PLUGIN_AFTER_BUILD FALSE)
 
     target_sources(PulsoDrum PRIVATE
-        Source/DrumEngine.h
+        Source/DrumEngine.h Source/PulsoBank.h Source/AudioCapture.h
         Source/PluginProcessor.h Source/PluginProcessor.cpp
         Source/PluginEditor.h Source/PluginEditor.cpp)
     target_compile_definitions(PulsoDrum PUBLIC
-        JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_VST3_CAN_REPLACE_VST2=0)
+        JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_USE_FLAC=1 JUCE_VST3_CAN_REPLACE_VST2=0)
     target_link_libraries(PulsoDrum PRIVATE
         juce::juce_audio_utils
         juce::juce_audio_processors
@@ -61,5 +62,5 @@ if(PULSO_TESTS)
     target_include_directories(PulsoDSPTests PRIVATE Source)
     find_package(Threads REQUIRED)
     target_link_libraries(PulsoDSPTests PRIVATE Threads::Threads)
-    add_test(NAME PulsoDSPTests COMMAND PulsoDSPTests)
+    add_test(NAME PulsoDSPTests COMMAND PulsoDSPTests "${CMAKE_CURRENT_SOURCE_DIR}/Examples/Pulso-Demo.pulso")
 endif()
