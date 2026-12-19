@@ -1,0 +1,36 @@
+PASS: Detects isolated impulses at host sample rates
+PASS: Rejects rapid retriggers inside minimum interval
+PASS: Rejects signal below threshold
+PASS: Stereo opposite polarity does not cancel detection
+PASS: Silence does not trigger
+PASS: Detects isolated impulses at host sample rates
+PASS: Rejects rapid retriggers inside minimum interval
+PASS: Rejects signal below threshold
+PASS: Stereo opposite polarity does not cancel detection
+PASS: Silence does not trigger
+PASS: Detects isolated impulses at host sample rates
+PASS: Rejects rapid retriggers inside minimum interval
+PASS: Rejects signal below threshold
+PASS: Stereo opposite polarity does not cancel detection
+PASS: Silence does not trigger
+PASS: Detector high-pass attenuates bass leakage
+PASS: Detector low-pass attenuates high-frequency leakage
+PASS: Stereo sample begins at correct channel values
+PASS: Sample ends without out-of-bounds read
+PASS: Linear interpolation preserves sample rate
+PASS: Octave up doubles playback speed
+PASS: Layers mix occupied slots with headroom trim
+PASS: Round robin cycles occupied slots only
+PASS: Velocity mode chooses lower and higher slots
+PASS: Dynamics scales sample amplitude
+PASS: Empty bank passes dry audio
+PASS: Mono output downmixes stereo and supports wet polarity inversion
+PASS: Dry mix excludes sample
+PASS: Original demo valid, finite and peak-normalised
+PASS: Original demo valid, finite and peak-normalised
+PASS: Original demo valid, finite and peak-normalised
+PASS: Four synthetic drum hits detected without tail retriggers
+PASS: Four synthetic drum hits detected without tail retriggers
+PASS: Four synthetic drum hits detected without tail retriggers
+PASS: Concurrent bank handoff survives 10,000 replacements
+35 checks passed.
