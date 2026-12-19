@@ -1,0 +1,31 @@
+name: Compilar Pulso Drum
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15
+
+    steps:
+      - name: Descargar proyecto
+        uses: actions/checkout@v4
+
+      - name: Compilar Audio Unit
+        run: bash scripts/build_mac.sh --au-only
+
+      - name: Empaquetar plugin
+        run: |
+          ditto -c -k --sequesterRsrc --keepParent \
+            "build-macos/PulsoDrum_artefacts/Release/AU/Pulso Drum.component" \
+            "PulsoDrum-macOS.zip"
+
+      - name: Descargar plugin compilado
+        uses: actions/upload-artifact@v4
+        with:
+          name: PulsoDrum
+          path: PulsoDrum-macOS.zip
+          if-no-files-found: error
